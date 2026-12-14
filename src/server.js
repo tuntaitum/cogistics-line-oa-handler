@@ -1,161 +1,57 @@
 import 'dotenv/config';
 import express from 'express';
-import { createHmac, timingSafeEqual } from 'node:crypto';
-import { readFileSync } from 'fs';
-import { fileURLToPath } from 'url';
-import { dirname, join } from 'path';
-import { saveVoiceRecord, createDraftVoice, updateDraftVoice } from './larkbase.js';
+import { randomBytes } from 'node:crypto';
+import { fileURLToPath } from 'node:url';
+import { dirname, join } from 'node:path';
+import { createContactRecord, updateDetailsRecord } from './larkbase.js';
 import { shouldSendForm, buildFormUrl, replyLineMessage, sendThankYouMessage } from './line.js';
 
-const __dirname = dirname(fileURLToPath(import.meta.url));
+const app=express();
+const publicDir=join(dirname(fileURLToPath(import.meta.url)),'../public');
+app.use(express.json({limit:'64kb'}));
+app.use(express.static(publicDir));
+app.get('/ping',(_,res)=>res.json({status:'alive'}));
+app.get('/',(_,res)=>res.redirect('/form'));
+app.get('/form',(_,res)=>res.sendFile(join(publicDir,'new_form.html')));
 
-const app = express();
-
-app.use(express.json());
-
-// Serve files inside /public as static files
-app.use(express.static(join(__dirname, '../public')));
-
-app.get('/ping', (req, res) => {
-
-  res.json({ status: 'alive' });
-
-});
-
-app.get('/', (req, res) => {
-  res.redirect('/form');
-});
-
-app.get('/form', (req, res) => {
-
-  const html = readFileSync(join(__dirname, '../public/form.html'), 'utf-8');
-
-  res.send(html);
-
-});
-
-app.post('/form/submit', async (req, res) => {
-  console.log('Form submit received');
-  res.status(200).json({ success: true });
-
-  const formData = req.body;
-  console.log('Submission:', formData.company, '|', formData.solution);
-
-  try {
-    await Promise.all([
-      saveVoiceRecord(formData),
-      sendThankYouMessage(formData.lineUserId, formData.contact, formData.company),
-    ]);
-    console.log('Form submission processed successfully');
-  } catch (error) {
-    console.error('Form submission error:', error.message);
-    console.error('Stack:', error.stack);
+// Single-process draft storage: use durable shared storage before multi-instance production.
+const requests=new Map(), drafts=new Map();
+const ttl=24*60*60*1000;
+setInterval(()=>{for(const [key,d] of requests) if(d.expires<Date.now()&&!d.pending){requests.delete(key);drafts.delete(d.token);}},60000).unref();
+const str=(d,k)=>typeof d?.[k]==='string'?d[k].trim():'';
+app.post('/form/draft/contact',async(req,res)=>{
+  const b=req.body; const d=Object.fromEntries(['company','contact','email','phone','solution','lineUserId'].map(k=>[k,str(b,k)]));
+  const requestId=str(b,'requestId');
+  if(!/^[\w-]{16,100}$/.test(requestId)||!d.company||!d.contact||!d.phone||!['veggie','food'].includes(d.solution)||(d.email&&!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(d.email))) return res.status(400).json({error:'Invalid contact details'});
+  let entry=requests.get(requestId); const fingerprint=JSON.stringify(d);
+  if(entry && entry.fingerprint!==fingerprint) return res.status(409).json({error:'Request ID already used'});
+  if(!entry){
+    entry={fingerprint,token:randomBytes(32).toString('hex'),contact:d,expires:Date.now()+ttl};
+    requests.set(requestId,entry);
+    entry.pending=createContactRecord(d).then(id=>{entry.id=id;drafts.set(entry.token,entry);}).finally(()=>{entry.pending=null;});
   }
+  try{if(entry.pending) await entry.pending;if(!entry.id) throw new Error('No record ID');return res.json({token:entry.token});}
+  catch(e){if(requests.get(requestId)===entry) requests.delete(requestId);console.error('Contact save:',e.message);return res.status(502).json({error:'Contact save failed'});}
 });
-
-function signDraft(payload) {
-  return createHmac('sha256', process.env.LARK_APP_SECRET)
-    .update(`draft-voice:${process.env.LARK_DRAFT_TABLE_ID}:${payload}`)
-    .digest('base64url');
-}
-
-function readDraftToken(token) {
-  if (typeof token !== 'string' || token.length > 512) return null;
-  const [payload, signature, extra] = token.split('.');
-  if (!payload || !signature || extra !== undefined) return null;
-  const expected = Buffer.from(signDraft(payload));
-  const supplied = Buffer.from(signature);
-  if (expected.length !== supplied.length || !timingSafeEqual(expected, supplied)) return null;
-
-  const [recordId, solution, expiresAt] = payload.split(':');
-  if (!/^rec[a-zA-Z0-9]+$/.test(recordId) || Number(expiresAt) <= Date.now()) return null;
-  return { recordId, solution };
-}
-
-app.post('/form/draft/contact', async (req, res) => {
-  if (!process.env.LARK_DRAFT_TABLE_ID) return res.sendStatus(404);
-
-  const { requestId, solution, lineUserId, ...body } = req.body ?? {};
-  const fields = ['company', 'contact', 'email', 'phone'];
-  if (
-    !['veggie', 'food'].includes(solution) ||
-    typeof requestId !== 'string' ||
-    !/^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i.test(requestId) ||
-    !fields.every(key => typeof body[key] === 'string' && body[key].trim()) ||
-    !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(body.email.trim())
-  ) return res.sendStatus(400);
-
-  const contact = Object.fromEntries(fields.map(key => [key, body[key].trim()]));
-  try {
-    const recordId = await createDraftVoice({
-      ...contact, solution, lineUserId: typeof lineUserId === 'string' ? lineUserId : '',
-    }, requestId);
-    if (!recordId) throw new Error('Lark response missing record ID');
-    const payload = `${recordId}:${solution}:${Date.now() + 2 * 60 * 60 * 1000}`;
-    res.json({ token: `${payload}.${signDraft(payload)}` });
-  } catch (error) {
-    console.error('Draft contact save failed:', error.message);
-    res.sendStatus(502);
-  }
+app.post('/form/draft/details',async(req,res)=>{
+  const b=req.body; const entry=drafts.get(str(b,'token'));
+  if(!entry||entry.expires<Date.now()) return res.status(410).json({error:'Draft expired or unavailable'});
+  const solution=entry.contact.solution;
+  if(str(b,'solution')!==solution) return res.status(400).json({error:'Solution mismatch'});
+  const keys=solution==='veggie'?['vegProduct','vegPainPoints','vegDetails']:['foodNeeds','foodProduct','foodEndpoints'];
+  const d={solution,...Object.fromEntries(keys.map(k=>[k,str(b,k)]))};
+  if(solution==='veggie'?!d.vegProduct:!d.foodNeeds||!d.foodProduct||!d.foodEndpoints) return res.status(400).json({error:'Missing required requirements'});
+  const fingerprint=JSON.stringify(d);
+  if(entry.completed) return entry.completed===fingerprint?res.json({success:true}):res.status(409).json({error:'Draft already submitted'});
+  if(entry.updating) return res.status(409).json({error:'Submission in progress; retry shortly'});
+  entry.updating=true;
+  try{await updateDetailsRecord(entry.id,d);entry.completed=fingerprint;res.json({success:true});
+    // Notification is best effort and never changes a successful Base update.
+    sendThankYouMessage(entry.contact.lineUserId,entry.contact.contact,entry.contact.company).catch(e=>console.error('LINE notification failed:',e.message));
+  }catch(e){console.error('Details save:',e.message);res.status(502).json({error:'Details save failed'});}finally{entry.updating=false;}
 });
-
-app.post('/form/draft/details', async (req, res) => {
-  if (!process.env.LARK_DRAFT_TABLE_ID) return res.sendStatus(404);
-
-  const { token, ...details } = req.body ?? {};
-  const draft = readDraftToken(token);
-  if (!draft) return res.sendStatus(403);
-  const commonFields = ['market', 'mainProduct', 'referral', 'extraInfo'];
-  const solutionFields = draft.solution === 'veggie'
-    ? ['vegProduct', 'vegEndProduct', 'vegVolume', 'vegPainPoints', 'vegDetails']
-    : ['foodProduct', 'foodType', 'foodVolume', 'foodOrigin', 'foodStorageTemp', 'foodTransportTemp', 'foodEndpoints'];
-  const fields = [...commonFields, ...solutionFields];
-  if (!fields.every(key => typeof details[key] === 'string') ||
-      !details.market.trim() || !details.mainProduct.trim()) return res.sendStatus(400);
-
-  try {
-    await updateDraftVoice(draft.recordId, {
-      ...Object.fromEntries(fields.map(key => [key, details[key]])),
-      solution: draft.solution,
-    });
-    res.json({ success: true });
-  } catch (error) {
-    console.error('Draft details save failed:', error.message);
-    res.sendStatus(502);
-  }
+app.post('/line-webhook',async(req,res)=>{
+  res.status(200).json({status:'ok'});
+  for(const event of req.body?.events||[]){try{const userId=event.source?.userId,replyToken=event.replyToken;if(!userId||!replyToken||!shouldSendForm(event))continue;await replyLineMessage(replyToken,buildFormUrl(userId));}catch(e){console.error('LINE event:',e.message);}}
 });
-
-app.post('/line-webhook', async (req, res) => {
-  // LINE requires immediate 200 response
-  res.status(200).json({ status: 'ok' });
-
-  const events = req.body?.events || [];
-  console.log(`Received ${events.length} LINE event(s)`);
-
-  for (const event of events) {
-    try {
-      const userId = event.source?.userId;
-      const replyToken = event.replyToken;
-
-      console.log('Event type:', event.type);
-      console.log('User ID:', userId);
-
-      if (!userId || !replyToken) continue;
-      if (!shouldSendForm(event)) continue;
-
-      const formUrl = buildFormUrl(userId);
-      console.log('Sending form URL:', formUrl);
-
-      await replyLineMessage(replyToken, formUrl);
-      console.log('Reply sent successfully');
-
-    } catch (error) {
-      console.error('Event error:', error.message);
-    }
-  }
-});
-
-const PORT = process.env.PORT || 3000;
-app.listen(PORT, () => {
-  console.log(`LINE OA Handler running on port ${PORT}`);
-});
+app.listen(process.env.PORT||3000,()=>console.log('LINE OA Handler running'));

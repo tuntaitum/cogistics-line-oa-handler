@@ -235,6 +235,12 @@
 <a class="btn-website" href="https://cogistics.co.th">
 <span data-en="Visit Our Website" data-th="เยี่ยมชมเว็บไซต์ของเรา" data-zh="访问我们的网站"></span> →
         </a>
+<div style="margin-top: 12px;">
+  <a class="btn-website" href="/product-catalog.pdf" download="Cogistics-Product-Catalog.pdf">
+    <span aria-hidden="true">↓</span>
+    <span data-th="ดาวน์โหลดแคตตาล็อกสินค้า" data-en="Download Product Catalog" data-zh="下载产品目录"></span> (PDF)
+  </a>
+</div>
 </div>
 </div><!-- /form-card -->
 <div class="form-footer">
@@ -336,7 +342,7 @@
   }
   function collectDestinations() {
     const names={modern:'Modern Trade',convenience:'Convenience Stores',factory:'Factories',restaurant:'Restaurants',other:'Others'};
-    return Array.from(document.querySelectorAll('[name="destinationGroup"]:checked'),g=>names[g.value]+': '+destinationValues(g.value).join(', ')).join('; ');
+    return Array.from(document.querySelectorAll('[name="destinationGroup"]:checked'),g=>names[g.value]+(destinationValues(g.value).length?': '+destinationValues(g.value).join(', '):'')).join('; ');
   }
   // ── VALIDATION ──
   function clearError(field) {
@@ -352,9 +358,9 @@
     let valid=true;
     const required=id=>{const f=document.getElementById(id); if(!f.querySelector('input,textarea').value.trim()){showError(id);valid=false;}else clearError(f);};
     if(pageNum===1 && !selectedSolution){showError('f-solution');valid=false;}
-    if(pageNum===2){['f-company','f-contact','f-email','f-phone'].forEach(required);if(!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(document.getElementById('email').value.trim())){showError('f-email');valid=false;}}
+    if(pageNum===2){['f-company','f-contact','f-phone'].forEach(required);clearError(document.getElementById('f-email'));if(document.getElementById('email').value.trim() && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(document.getElementById('email').value.trim())){showError('f-email');valid=false;}}
     if(pageNum===3) required('f-veg-product');
-    if(pageNum===4){['f-food-needs','f-food-product'].forEach(required);const groups=[...document.querySelectorAll('[name="destinationGroup"]:checked')];if(!groups.length || groups.some(g=>!destinationValues(g.value).length)){showError('f-food-endpoints');valid=false;}else clearError(document.getElementById('f-food-endpoints'));}
+    if(pageNum===4){['f-food-needs','f-food-product'].forEach(required);const groups=[...document.querySelectorAll('[name="destinationGroup"]:checked')];if(!groups.length){showError('f-food-endpoints');valid=false;}else clearError(document.getElementById('f-food-endpoints'));}
     return valid;
   }
 
@@ -388,40 +394,12 @@
     });
 
     const solution = selectedSolution;
-    const foodTypeVal = document.querySelector('[name="foodType"]:checked')?.value || '';
-    const foodTypeOther = getVal('foodTypeOtherText');
-    const foodType = foodTypeVal === 'other' && foodTypeOther ? `อื่นๆ: ${foodTypeOther}` : foodTypeVal;
-
     return {
-      lineUserId,
-      // Contact details
-      company: getVal('company'),
-      contact: getVal('contact'),
-      email: getVal('email'),
-      phone: getVal('phone'),
-      // Company profile
-      market: getChecked('market').join(', '),
-      mainProduct: getVal('mainProduct'),
-      // Page 1
-      solution,
-      // Page 3 (Veggie)
-      vegProduct: solution==='veggie'?getVal('vegProduct'):'',
-      vegEndProduct: getVal('vegEndProduct'),
-      vegVolume: getVal('vegVolume'),
-      vegPainPoints: solution==='veggie'?getChecked('vegPain').join(', '):'',
-      vegDetails: solution==='veggie'?getVal('vegDetails'):'',
-      // Page 4 (Food)
-      foodProduct: solution==='food'?getVal('foodProduct'):'',
-      foodType,
-      foodVolume: getVal('foodVolume'),
-      foodOrigin: getVal('foodOrigin'),
-      foodStorageTemp: getVal('foodStorageTemp'),
-      foodTransportTemp: getVal('foodTransportTemp'),
-      foodEndpoints: solution==='food'?collectDestinations():'',
-       foodNeeds: solution==='food'?getVal('foodNeeds'):'',
-      // Legacy keys retained for backend compatibility
-      referral: '',
-      extraInfo: '',
+      lineUserId, company:getVal('company'), contact:getVal('contact'),
+      email:getVal('email'), phone:getVal('phone'), solution,
+      ...(solution==='veggie' ? {
+        vegProduct:getVal('vegProduct'), vegPainPoints:getChecked('vegPain').join(', '), vegDetails:getVal('vegDetails')
+      } : {foodNeeds:getVal('foodNeeds'), foodProduct:getVal('foodProduct'), foodEndpoints:collectDestinations()})
     };
   }
 
@@ -481,7 +459,8 @@
     }
 
     const btn = document.getElementById(`submitBtn${pageNum}`);
-    if (!draftToken || btn.disabled) return;
+    if (btn.disabled) return;
+    if (!draftToken) { showSaveError(new Error('Missing draft token')); return; }
     btn.disabled = true;
     btn.classList.add('loading');
 
@@ -491,10 +470,10 @@
       const response = await fetch('/form/draft/details', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ ...data, token: draftToken }),
+        body: JSON.stringify({ token: draftToken, solution: data.solution, ...(data.solution === 'veggie' ? {vegProduct:data.vegProduct,vegPainPoints:data.vegPainPoints,vegDetails:data.vegDetails} : {foodNeeds:data.foodNeeds,foodProduct:data.foodProduct,foodEndpoints:data.foodEndpoints}) }),
       });
 
-      if (!response.ok) throw new Error('Server error');
+      if (!response.ok) { const error = await response.json().catch(()=>({})); throw new Error(error.error || `HTTP ${response.status}`); }
 
       showSuccess();
     } catch (error) {
