@@ -22,23 +22,27 @@ async function writeRecord(fields, recordId) {
 }
 export function createContactRecord(d) {
   return writeRecord({
-    'Client':d.company,
-    'ชื่อผู้ติดต่อ':d.contact,
-    'อีเมลผู้ติดต่อ':d.email,
-    'เบอร์ผู้ติดต่อ':d.phone,
-    'LINE ID':d.lineUserId,
-    'Cogistics Solution':d.solution==='veggie'?'Vegetable Industry Solutions':'Food Pipeline Solutions'
+    'Client': d.company,
+    'ชื่อผู้ติดต่อ': d.contact,
+    'อีเมลผู้ติดต่อ': d.email,
+    'เบอร์ผู้ติดต่อ': d.phone,
+    'LINE ID': d.lineUserId,
+    'Cogistics Solution': d.solutio === 'veggie'
+      ?'Vegetable Industry Solutions'
+      :'Food Pipeline Solutions',
+    'Info Status': 'Partial'
   });
 }
 export function updateDetailsRecord(id,d) {
-  const fields = d.solution==='veggie' ? {
-    'สินค้าที่กำลังตามหา':d.vegProduct,
-    'ปัญหาฝั่งลูกค้า':d.vegPainPoints,
-    'อธิบาย Solution':d.vegDetails
+  const fields = d.solution === 'veggie' ? {
+    'สินค้าที่กำลังตามหา': d.vegProduct,
+    'ปัญหาฝั่งลูกค้า': d.vegPainPoints,
+    'อธิบาย Solution': d.vegDetails
   } : {
-    '(3PL) สินค้ากับขนาดสินค้า':d.foodProduct,
-    '(3PL) จุดหมายปลายทางของสินค้า':d.foodEndpoints,
-    '(3PL) ความต้องการของลูกค้า':d.foodNeeds
+    '(3PL) สินค้ากับขนาดสินค้า': d.foodProduct,
+    '(3PL) จุดหมายปลายทางของสินค้า': d.foodEndpoints,
+    '(3PL) ความต้องการของลูกค้า': d.foodNeeds
   };
+  fields['Info Status'] = 'Complete';
   return writeRecord(fields,id);
 }
